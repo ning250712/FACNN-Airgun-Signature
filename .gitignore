@@ -1,0 +1,23 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.venv/
+venv/
+
+# Experiment outputs, checkpoints, and generated plots
+outputs/
+*.pth
+*.pt
+*.pkl
+*.csv
+*.png
+*.svg
+*.jpg
+
+# OS / Editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
