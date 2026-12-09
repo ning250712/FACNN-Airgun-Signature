@@ -22,18 +22,26 @@ Usage:
   python baseline_comparison.py
   python baseline_comparison.py --epochs 400 --seeds 42
   python baseline_comparison.py --models FACNN,ResNet1D,FNO1D
+  python baseline_comparison.py --targets FNO1D:mse,FNO1D:logfft,ResNet1D:logfft --tune --epochs 400 --seeds 42
   python baseline_comparison.py --quick
 """
 
 import argparse
+import json
 import os
+import time
 import warnings
 
+import numpy as np
 import pandas as pd
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+import torch.optim as optim
 from sklearn.model_selection import train_test_split
+from sklearn.preprocessing import StandardScaler
+from torch.optim.lr_scheduler import ReduceLROnPlateau
+from torch.utils.data import DataLoader, TensorDataset
 
 from facnn_model import (
     DEFAULT_BETA,
@@ -46,6 +54,7 @@ from facnn_model import (
     get_device,
     get_device_info,
     load_dataset,
+    set_seed,
     train_model,
 )
 
@@ -291,6 +300,167 @@ BENCHMARK_SUITE = [
 
 
 # ============================================================================
+# Validation-Only Optuna Hyperparameter Optimization
+# ============================================================================
+def run_optuna_hpo(
+    model_name: str,
+    loss_mode: str,
+    X_train_full: np.ndarray,
+    y_train_full: np.ndarray,
+    seed: int,
+    args,
+    device: torch.device,
+    run_dir: str,
+):
+    """Equal-budget Optuna HPO strictly on the internal 85/15 train/val split.
+
+    The 20% held-out test set is NEVER touched during HPO.
+    """
+    try:
+        import optuna
+        optuna.logging.set_verbosity(optuna.logging.WARNING)
+    except ImportError as exc:
+        raise ImportError(
+            "Optuna is required for --tune. Install it via `pip install optuna`."
+        ) from exc
+
+    os.makedirs(run_dir, exist_ok=True)
+    n_trials = args.hpo_trials
+    hpo_epochs = args.hpo_epochs
+
+    X_tr, X_val, y_tr, y_val = train_test_split(
+        X_train_full, y_train_full, test_size=0.15, random_state=seed
+    )
+    scaler_X = StandardScaler().fit(X_tr)
+    scaler_y = StandardScaler().fit(y_tr)
+
+    X_tr_t = torch.tensor(scaler_X.transform(X_tr), dtype=torch.float32, device=device)
+    y_tr_t = torch.tensor(scaler_y.transform(y_tr), dtype=torch.float32, device=device)
+    X_val_t = torch.tensor(scaler_X.transform(X_val), dtype=torch.float32, device=device)
+    y_val_t = torch.tensor(scaler_y.transform(y_val), dtype=torch.float32, device=device)
+    y_mean_t = torch.tensor(scaler_y.mean_, dtype=torch.float32, device=device)
+    y_scale_t = torch.tensor(scaler_y.scale_, dtype=torch.float32, device=device)
+
+    print(
+        f"\n[HPO {model_name}_{loss_mode}_seed{seed}] "
+        f"{n_trials} trials x up to {hpo_epochs} epochs (validation split only)..."
+    )
+    t_hpo_start = time.perf_counter()
+
+    def objective(trial):
+        lr = trial.suggest_float("lr", 1e-5, 1e-2, log=True)
+        weight_decay = trial.suggest_float("weight_decay", 1e-6, 1e-2, log=True)
+        dropout = trial.suggest_float("dropout", 0.0, 0.5)
+        batch_size = trial.suggest_categorical("batch_size", [64, 128, 256])
+
+        set_seed(seed + trial.number)
+        model = build_model(model_name, input_size=X_tr.shape[1], dropout=dropout).to(device)
+        criterion = FACNNLoss(mode=loss_mode, wave_size=TARGET_WAVE_POINTS, beta=args.beta).to(device)
+        optimizer = optim.AdamW(model.parameters(), lr=lr, weight_decay=weight_decay)
+        scheduler = ReduceLROnPlateau(optimizer, mode="min", factor=0.5, patience=12)
+        loader = DataLoader(
+            TensorDataset(X_tr_t, y_tr_t),
+            batch_size=batch_size,
+            shuffle=True,
+            generator=torch.Generator(device="cpu").manual_seed(seed + trial.number),
+        )
+
+        best_val = float("inf")
+        no_improve = 0
+        try:
+            for ep in range(1, hpo_epochs + 1):
+                model.train()
+                criterion.train()
+                for bx, by in loader:
+                    optimizer.zero_grad()
+                    pred_phys = model(bx) * y_scale_t + y_mean_t
+                    true_phys = by * y_scale_t + y_mean_t
+                    loss, _ = criterion(pred_phys, true_phys)
+                    if not torch.isfinite(loss):
+                        raise optuna.TrialPruned()
+                    loss.backward()
+                    torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+                    optimizer.step()
+
+                model.eval()
+                criterion.eval()
+                with torch.no_grad():
+                    val_pred_phys = model(X_val_t) * y_scale_t + y_mean_t
+                    val_true_phys = y_val_t * y_scale_t + y_mean_t
+                    val_loss_t, _ = criterion(val_pred_phys, val_true_phys)
+                    val_loss = float(val_loss_t.item())
+
+                if not np.isfinite(val_loss):
+                    raise optuna.TrialPruned()
+
+                scheduler.step(val_loss)
+                if val_loss < best_val - 1e-6:
+                    best_val = val_loss
+                    no_improve = 0
+                else:
+                    no_improve += 1
+
+                trial.report(best_val, ep)
+                if trial.should_prune():
+                    raise optuna.TrialPruned()
+                if no_improve >= 25:
+                    break
+        except RuntimeError as err:
+            if "out of memory" in str(err).lower():
+                if device.type == "cuda":
+                    torch.cuda.empty_cache()
+                raise optuna.TrialPruned()
+            raise
+        finally:
+            del model, optimizer, criterion
+            if device.type == "cuda":
+                torch.cuda.empty_cache()
+
+        return best_val
+
+    sampler = optuna.samplers.TPESampler(seed=seed)
+    pruner = optuna.pruners.MedianPruner(
+        n_startup_trials=min(5, max(2, n_trials // 3)),
+        n_warmup_steps=min(10, max(3, hpo_epochs // 5)),
+        interval_steps=5,
+    )
+    study = optuna.create_study(direction="minimize", sampler=sampler, pruner=pruner)
+    study.enqueue_trial({
+        "lr": args.lr,
+        "weight_decay": args.weight_decay,
+        "dropout": args.dropout,
+        "batch_size": args.batch_size if args.batch_size in (64, 128, 256) else 128,
+    })
+    study.optimize(objective, n_trials=n_trials, show_progress_bar=False)
+
+    hpo_time_s = time.perf_counter() - t_hpo_start
+    best_params = dict(study.best_params)
+    hpo_summary = {
+        "model": model_name,
+        "loss_mode": loss_mode,
+        "seed": seed,
+        "n_trials": n_trials,
+        "hpo_epochs": hpo_epochs,
+        "n_complete": sum(1 for t in study.trials if t.state == optuna.trial.TrialState.COMPLETE),
+        "n_pruned": sum(1 for t in study.trials if t.state == optuna.trial.TrialState.PRUNED),
+        "best_val_loss": float(study.best_value),
+        "hpo_time_s": round(hpo_time_s, 2),
+        "best_params": best_params,
+    }
+    with open(os.path.join(run_dir, "hpo_best_params.json"), "w", encoding="utf-8") as f:
+        json.dump(hpo_summary, f, indent=2)
+    study.trials_dataframe().to_csv(os.path.join(run_dir, "hpo_trials.csv"), index=False)
+
+    print(
+        f"[HPO DONE {model_name}_{loss_mode}] best_val={study.best_value:.5f} | "
+        f"lr={best_params['lr']:.4e}, bs={best_params['batch_size']}, "
+        f"wd={best_params['weight_decay']:.4e}, dropout={best_params['dropout']:.4f} | "
+        f"time={hpo_time_s:.1f}s ({hpo_summary['n_complete']} complete, {hpo_summary['n_pruned']} pruned)"
+    )
+    return best_params, hpo_summary
+
+
+# ============================================================================
 # CLI & Benchmark Runner
 # ============================================================================
 def parse_args():
@@ -298,10 +468,10 @@ def parse_args():
     p.add_argument("--data-dir", type=str, default=DEFAULT_DATA_DIR)
     p.add_argument("--out-dir", type=str, default=DEFAULT_OUT_DIR)
     p.add_argument("--epochs", type=int, default=400)
-    p.add_argument("--batch-size", type=int, default=256)
-    p.add_argument("--lr", type=float, default=1e-3)
-    p.add_argument("--weight-decay", type=float, default=1e-5)
-    p.add_argument("--dropout", type=float, default=0.2)
+    p.add_argument("--batch-size", type=int, default=128)
+    p.add_argument("--lr", type=float, default=2e-3)
+    p.add_argument("--weight-decay", type=float, default=1e-4)
+    p.add_argument("--dropout", type=float, default=0.15)
     p.add_argument("--beta", type=float, default=DEFAULT_BETA)
     p.add_argument("--seeds", type=str, default="42")
     p.add_argument(
@@ -310,6 +480,19 @@ def parse_args():
         default="",
         help="Optional comma-separated filter of model names (e.g. FACNN,CNN,ResNet1D)",
     )
+    p.add_argument(
+        "--targets",
+        type=str,
+        default="",
+        help="Optional comma-separated model:loss pairs (e.g. FNO1D:mse,FNO1D:logfft,ResNet1D:logfft)",
+    )
+    p.add_argument(
+        "--tune",
+        action="store_true",
+        help="Run equal-budget Optuna HPO strictly on the 15%% internal validation split before final training",
+    )
+    p.add_argument("--hpo-trials", type=int, default=30, help="Optuna HPO trials per configuration (default: 30)")
+    p.add_argument("--hpo-epochs", type=int, default=150, help="Max epochs per Optuna trial (default: 150)")
     p.add_argument("--quick", action="store_true", help="Fast smoke test (10 epochs, CNN+FACNN)")
     return p.parse_args()
 
@@ -319,17 +502,27 @@ def main():
     if args.quick:
         args.epochs = 10
         args.seeds = "42"
-        if not args.models:
+        args.hpo_trials = 2
+        args.hpo_epochs = 5
+        if not args.models and not args.targets:
             args.models = "CNN,FACNN"
 
     seeds = [int(s.strip()) for s in args.seeds.split(",") if s.strip()]
-    model_filter = {m.strip().lower() for m in args.models.split(",") if m.strip()}
-
-    suite = [
-        (m, loss_mode)
-        for m, loss_mode in BENCHMARK_SUITE
-        if not model_filter or m.lower() in model_filter
-    ]
+    if args.targets:
+        suite = []
+        for item in args.targets.split(","):
+            item = item.strip()
+            if not item:
+                continue
+            m_name, l_mode = item.split(":", 1)
+            suite.append((m_name.strip(), l_mode.strip()))
+    else:
+        model_filter = {m.strip().lower() for m in args.models.split(",") if m.strip()}
+        suite = [
+            (m, loss_mode)
+            for m, loss_mode in BENCHMARK_SUITE
+            if not model_filter or m.lower() in model_filter
+        ]
 
     device = get_device()
     print(f"Device: {get_device_info(device)}")
@@ -339,11 +532,26 @@ def main():
 
     os.makedirs(args.out_dir, exist_ok=True)
     rows = []
+    hpo_records = []
     for model_name, loss_mode in suite:
         for seed in seeds:
-            model = build_model(model_name, input_size=X.shape[1], dropout=args.dropout)
-            criterion = FACNNLoss(mode=loss_mode, wave_size=TARGET_WAVE_POINTS, beta=args.beta)
             run_dir = os.path.join(args.out_dir, f"{model_name}_{loss_mode}_seed{seed}")
+            eff_lr = args.lr
+            eff_wd = args.weight_decay
+            eff_dropout = args.dropout
+            eff_bs = args.batch_size
+            if args.tune:
+                best_params, hpo_summary = run_optuna_hpo(
+                    model_name, loss_mode, X_train, y_train, seed, args, device, run_dir
+                )
+                eff_lr = best_params["lr"]
+                eff_wd = best_params["weight_decay"]
+                eff_dropout = best_params["dropout"]
+                eff_bs = int(best_params["batch_size"])
+                hpo_records.append(hpo_summary)
+
+            model = build_model(model_name, input_size=X.shape[1], dropout=eff_dropout)
+            criterion = FACNNLoss(mode=loss_mode, wave_size=TARGET_WAVE_POINTS, beta=args.beta)
             metrics, _, _, _ = train_model(
                 model=model,
                 criterion=criterion,
@@ -353,15 +561,20 @@ def main():
                 y_test=y_test,
                 device=device,
                 epochs=args.epochs,
-                batch_size=args.batch_size,
-                lr=args.lr,
-                weight_decay=args.weight_decay,
+                batch_size=eff_bs,
+                lr=eff_lr,
+                weight_decay=eff_wd,
                 seed=seed,
                 save_dir=run_dir,
             )
             metrics["model"] = model_name
             metrics["loss_mode"] = loss_mode
             metrics["seed"] = seed
+            metrics["lr"] = float(eff_lr)
+            metrics["batch_size"] = int(eff_bs)
+            metrics["weight_decay"] = float(eff_wd)
+            metrics["dropout"] = float(eff_dropout)
+            metrics["tuned"] = bool(args.tune)
             rows.append(metrics)
             print(
                 f"[{model_name:<8} | {loss_mode:<6} | seed={seed}] "
@@ -370,8 +583,18 @@ def main():
                 f"LogFFT={metrics['LogFFT_RMSE']:.4f} | Inf={metrics['inf_ms_single']:.2f}ms"
             )
 
+    if hpo_records:
+        hpo_path = os.path.join(args.out_dir, "hpo_summary.json")
+        with open(hpo_path, "w", encoding="utf-8") as f:
+            json.dump(hpo_records, f, indent=2)
+        print(f"Saved HPO summary to: {hpo_path}")
+
     df = pd.DataFrame(rows)
     out_csv = os.path.join(args.out_dir, "baseline_comparison.csv")
+    if (args.targets or args.models) and os.path.exists(out_csv):
+        df_prev = pd.read_csv(out_csv)
+        df = pd.concat([df_prev, df], ignore_index=True)
+        df = df.drop_duplicates(subset=["model", "loss_mode", "seed"], keep="last").reset_index(drop=True)
     df.to_csv(out_csv, index=False)
     print(f"\nSaved benchmark summary to: {out_csv}")
 

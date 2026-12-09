@@ -86,18 +86,26 @@ Benchmarks all 8 model–loss configurations under identical splits (Pure MSE: C
 ```bash
 python baseline_comparison.py --epochs 400 --seeds 42
 ```
+To run equal-budget validation-only Optuna hyperparameter tuning (`30 trials × 150 epochs` with `MedianPruner`, keeping the 20% test set strictly held out) before final 400-epoch training:
+```bash
+python baseline_comparison.py --epochs 400 --seeds 42 --tune --hpo-trials 30 --hpo-epochs 150
+```
+You can also target specific `model:loss` pairs (e.g., `FNO1D` and `ResNet1D (Log-RFFT)`):
+```bash
+python baseline_comparison.py --targets FNO1D:mse,FNO1D:logfft,ResNet1D:logfft --tune --epochs 400 --seeds 42
+```
 
 ### 3. Ablation Study
 Runs loss ablation (Pure MSE vs. Time-Weighted+Derivative vs. Full Log-RFFT), network architecture ablation (plain vs. multi-scale residual blocks, encoder capacities `[128,64]` to `[1024,512]`), and spectral weight $\beta \in \{0.02, 0.05, 0.10, 0.25, 0.50, 1.00\}$ sensitivity:
 ```bash
-python ablation_study.py --part all --epochs 400 --seed 42
+python ablation_study.py --part all --epochs 300 --seed 42
 ```
 You can also run individual parts with `--part loss`, `--part arch`, or `--part beta`.
 
 ### 4. Out-of-Distribution (OOD) Generalization
-Evaluates bidirectional quantile-gapped extrapolation (`train <= P30`, `test >= P70`, 40% gap) across Volume, Depth, Array Scale, and Pressure, plus a random in-distribution reference split:
+Evaluates bidirectional quantile-gapped extrapolation (`train <= P30`, `test >= P70`, discarding intermediate samples `P30 < x < P70`) across Volume, Depth, and Array Scale, plus a 0-gap discrete Pressure holdout and random in-distribution reference split:
 ```bash
-python ood_generalization.py --epochs 400 --seed 42
+python ood_generalization.py --epochs 300 --seed 42
 ```
 
 ### 5. Surrogate-Assisted Inverse Array Design
