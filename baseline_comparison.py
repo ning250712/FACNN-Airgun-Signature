@@ -325,8 +325,8 @@ def run_optuna_hpo(
         ) from exc
 
     os.makedirs(run_dir, exist_ok=True)
-    n_trials = args.hpo_trials
-    hpo_epochs = args.hpo_epochs
+    n_trials = args.resnet_hpo_trials if model_name.lower() in ("resnet1d", "resnet") else args.hpo_trials
+    hpo_epochs = args.resnet_hpo_epochs if model_name.lower() in ("resnet1d", "resnet") else args.hpo_epochs
 
     X_tr, X_val, y_tr, y_val = train_test_split(
         X_train_full, y_train_full, test_size=0.15, random_state=seed
@@ -431,7 +431,30 @@ def run_optuna_hpo(
         "dropout": args.dropout,
         "batch_size": args.batch_size if args.batch_size in (64, 128, 256) else 128,
     })
-    study.optimize(objective, n_trials=n_trials, show_progress_bar=False)
+
+    trials_csv_path = os.path.join(run_dir, "hpo_trials.csv")
+
+    def _trial_progress_callback(st, tr):
+        elapsed = time.perf_counter() - t_hpo_start
+        state_name = tr.state.name
+        val_str = f"{tr.value:.5f}" if tr.value is not None else "pruned"
+        try:
+            best_str = f"{st.best_value:.5f}"
+        except ValueError:
+            best_str = "N/A"
+        print(
+            f"  [HPO {model_name}_{loss_mode} | Trial {tr.number + 1:>2d}/{n_trials}] "
+            f"state={state_name:<8} | val={val_str} | best={best_str} | elapsed={elapsed:.1f}s",
+            flush=True,
+        )
+        st.trials_dataframe().to_csv(trials_csv_path, index=False)
+
+    study.optimize(
+        objective,
+        n_trials=n_trials,
+        callbacks=[_trial_progress_callback],
+        show_progress_bar=False,
+    )
 
     hpo_time_s = time.perf_counter() - t_hpo_start
     best_params = dict(study.best_params)
@@ -449,7 +472,7 @@ def run_optuna_hpo(
     }
     with open(os.path.join(run_dir, "hpo_best_params.json"), "w", encoding="utf-8") as f:
         json.dump(hpo_summary, f, indent=2)
-    study.trials_dataframe().to_csv(os.path.join(run_dir, "hpo_trials.csv"), index=False)
+    study.trials_dataframe().to_csv(trials_csv_path, index=False)
 
     print(
         f"[HPO DONE {model_name}_{loss_mode}] best_val={study.best_value:.5f} | "
@@ -493,8 +516,35 @@ def parse_args():
     )
     p.add_argument("--hpo-trials", type=int, default=30, help="Optuna HPO trials per configuration (default: 30)")
     p.add_argument("--hpo-epochs", type=int, default=150, help="Max epochs per Optuna trial (default: 150)")
+    p.add_argument(
+        "--resnet-hpo-trials",
+        type=int,
+        default=30,
+        help="Optuna HPO trials for ResNet1D (default: 30; lower e.g. to 15 on slower GPUs)",
+    )
+    p.add_argument(
+        "--resnet-hpo-epochs",
+        type=int,
+        default=150,
+        help="Max epochs per Optuna trial for ResNet1D (default: 150; lower e.g. to 80 on slower GPUs)",
+    )
+    p.add_argument(
+        "--skip-existing",
+        action="store_true",
+        help="Skip (model, loss, seed) runs whose metrics.json already exists in out-dir",
+    )
     p.add_argument("--quick", action="store_true", help="Fast smoke test (10 epochs, CNN+FACNN)")
     return p.parse_args()
+
+
+def _save_summary_csv(rows: list, out_csv: str, merge_existing: bool):
+    df = pd.DataFrame(rows)
+    if merge_existing and os.path.exists(out_csv):
+        df_prev = pd.read_csv(out_csv)
+        df = pd.concat([df_prev, df], ignore_index=True)
+        df = df.drop_duplicates(subset=["model", "loss_mode", "seed"], keep="last").reset_index(drop=True)
+    df.to_csv(out_csv, index=False)
+    return df
 
 
 def main():
@@ -504,6 +554,8 @@ def main():
         args.seeds = "42"
         args.hpo_trials = 2
         args.hpo_epochs = 5
+        args.resnet_hpo_trials = 2
+        args.resnet_hpo_epochs = 5
         if not args.models and not args.targets:
             args.models = "CNN,FACNN"
 
@@ -531,11 +583,25 @@ def main():
     print(f"Dataset loaded: total={len(X)}, train={len(X_train)}, test={len(X_test)}")
 
     os.makedirs(args.out_dir, exist_ok=True)
+    out_csv = os.path.join(args.out_dir, "baseline_comparison.csv")
+    merge_existing = bool(args.targets or args.models or args.skip_existing)
     rows = []
     hpo_records = []
     for model_name, loss_mode in suite:
         for seed in seeds:
             run_dir = os.path.join(args.out_dir, f"{model_name}_{loss_mode}_seed{seed}")
+            metrics_json_path = os.path.join(run_dir, "metrics.json")
+            if args.skip_existing and os.path.exists(metrics_json_path):
+                with open(metrics_json_path, "r", encoding="utf-8") as f:
+                    metrics = json.load(f)
+                rows.append(metrics)
+                print(
+                    f"[SKIP {model_name:<8} | {loss_mode:<6} | seed={seed}] "
+                    f"R2={metrics['R2']:.5f} | NRMSE={metrics['NRMSE']:.5f} | "
+                    f"HF_Rel={metrics['HF_RelErr']:.4f} (cached)"
+                )
+                continue
+
             eff_lr = args.lr
             eff_wd = args.weight_decay
             eff_dropout = args.dropout
@@ -575,7 +641,10 @@ def main():
             metrics["weight_decay"] = float(eff_wd)
             metrics["dropout"] = float(eff_dropout)
             metrics["tuned"] = bool(args.tune)
+            with open(metrics_json_path, "w", encoding="utf-8") as f:
+                json.dump(metrics, f, indent=2)
             rows.append(metrics)
+            _save_summary_csv(rows, out_csv, merge_existing=merge_existing)
             print(
                 f"[{model_name:<8} | {loss_mode:<6} | seed={seed}] "
                 f"Params={metrics['n_params']:,} | R2={metrics['R2']:.5f} | "
@@ -589,13 +658,7 @@ def main():
             json.dump(hpo_records, f, indent=2)
         print(f"Saved HPO summary to: {hpo_path}")
 
-    df = pd.DataFrame(rows)
-    out_csv = os.path.join(args.out_dir, "baseline_comparison.csv")
-    if (args.targets or args.models) and os.path.exists(out_csv):
-        df_prev = pd.read_csv(out_csv)
-        df = pd.concat([df_prev, df], ignore_index=True)
-        df = df.drop_duplicates(subset=["model", "loss_mode", "seed"], keep="last").reset_index(drop=True)
-    df.to_csv(out_csv, index=False)
+    _save_summary_csv(rows, out_csv, merge_existing=merge_existing)
     print(f"\nSaved benchmark summary to: {out_csv}")
 
 

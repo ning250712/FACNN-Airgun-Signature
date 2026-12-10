@@ -146,10 +146,10 @@ def parse_args():
     p.add_argument("--out-dir", type=str, default=DEFAULT_OUT_DIR)
     p.add_argument("--part", type=str, default="all", choices=["all", "loss", "arch", "beta"])
     p.add_argument("--epochs", type=int, default=400)
-    p.add_argument("--batch-size", type=int, default=512)
-    p.add_argument("--lr", type=float, default=3.14e-3)
-    p.add_argument("--weight-decay", type=float, default=1.26e-4)
-    p.add_argument("--dropout", type=float, default=0.35)
+    p.add_argument("--batch-size", type=int, default=256)
+    p.add_argument("--lr", type=float, default=1e-3)
+    p.add_argument("--weight-decay", type=float, default=1e-5)
+    p.add_argument("--dropout", type=float, default=0.2)
     p.add_argument("--seed", type=int, default=42)
     p.add_argument("--quick", action="store_true", help="Fast smoke test (10 epochs, loss part)")
     return p.parse_args()
@@ -166,6 +166,10 @@ def main():
     X, y = load_dataset(args.data_dir)
     X_train, X_test, y_train, y_test = train_test_split(X, y, test_size=0.2, random_state=42)
     print(f"Dataset loaded: total={len(X)}, train={len(X_train)}, test={len(X_test)}")
+    print(
+        f"Ablation config: epochs={args.epochs}, lr={args.lr:.1e}, bs={args.batch_size}, "
+        f"wd={args.weight_decay:.1e}, dropout={args.dropout}, seed={args.seed}"
+    )
 
     configs = build_ablation_configs(args.part)
     os.makedirs(args.out_dir, exist_ok=True)

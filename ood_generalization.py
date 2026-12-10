@@ -130,10 +130,10 @@ def parse_args():
     p.add_argument("--train-pct", type=float, default=30.0)
     p.add_argument("--test-pct", type=float, default=30.0)
     p.add_argument("--epochs", type=int, default=400)
-    p.add_argument("--batch-size", type=int, default=512)
-    p.add_argument("--lr", type=float, default=3.14e-3)
-    p.add_argument("--weight-decay", type=float, default=1.26e-4)
-    p.add_argument("--dropout", type=float, default=0.35)
+    p.add_argument("--batch-size", type=int, default=128)
+    p.add_argument("--lr", type=float, default=4.69e-3)
+    p.add_argument("--weight-decay", type=float, default=1.63e-4)
+    p.add_argument("--dropout", type=float, default=0.0046)
     p.add_argument("--beta", type=float, default=DEFAULT_BETA)
     p.add_argument("--seed", type=int, default=42)
     p.add_argument("--quick", action="store_true", help="Fast smoke test (10 epochs, volume only)")
@@ -151,6 +151,10 @@ def main():
     print(f"Device: {get_device_info(device)}")
     X, y = load_dataset(args.data_dir)
     descriptors = compute_array_descriptors(X)
+    print(
+        f"OOD config: single-stage, epochs={args.epochs}, lr={args.lr:.2e}, "
+        f"bs={args.batch_size}, wd={args.weight_decay:.2e}, dropout={args.dropout}, beta={args.beta}"
+    )
 
     os.makedirs(args.out_dir, exist_ok=True)
     rows = []
